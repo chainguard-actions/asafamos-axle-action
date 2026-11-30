@@ -4,6 +4,7 @@ author: "axle"
 branding:
   icon: shield
   color: green
+
 inputs:
   url:
     description: "URL to scan. When empty (default), the Action uses install-command + build-command + start-command to run the project locally and scans http://localhost:<wait-on-port>."
@@ -52,6 +53,7 @@ inputs:
     description: "Port to wait for before running the scan against localhost (used only when url is empty). Default: 3000."
     required: false
     default: "3000"
+
 outputs:
   json-path:
     description: "Absolute filesystem path to the machine-readable JSON scan report."
@@ -62,6 +64,7 @@ outputs:
   failing:
     description: "'true' when at least one violation at or above fail-on severity was found, 'false' otherwise."
     value: ${{ steps.run.outputs.failing }}
+
 runs:
   using: composite
   steps:
@@ -85,6 +88,7 @@ runs:
     - uses: chainguard-actions/actions-setup-node@031fc9bd73e651da81e6a7294b2af29e64d5f39c # v4
       with:
         node-version: "22"
+
     - name: Resolve axle CLI package root
       id: axle-pkg
       shell: bash
@@ -93,26 +97,31 @@ runs:
         # The CLI bundle ships next to this action.yml under ./cli.
         safe=$(printf '%s' "$GITHUB_ACTION_PATH" | tr -d '\n\r')
         echo "dir=${safe}/cli" >> "$GITHUB_OUTPUT"
+
     - name: Install axle CLI dependencies
       shell: bash
       working-directory: ${{ steps.axle-pkg.outputs.dir }}
       run: npm ci --omit=optional
+
     - name: Cache Playwright browsers
       id: pw
       uses: chainguard-actions/actions-cache@1a492a110f951652a0d2d3327bc20ee36867788e # v4
       with:
         path: ~/.cache/ms-playwright
         key: axle-playwright-${{ runner.os }}-${{ hashFiles(format('{0}/package-lock.json', steps.axle-pkg.outputs.dir)) }}
+
     - name: Install Chromium (cache miss)
       if: steps.pw.outputs.cache-hit != 'true'
       shell: bash
       working-directory: ${{ steps.axle-pkg.outputs.dir }}
       run: npx playwright install chromium --with-deps
+
     - name: Install Chromium system deps (cache hit)
       if: steps.pw.outputs.cache-hit == 'true'
       shell: bash
       working-directory: ${{ steps.axle-pkg.outputs.dir }}
       run: npx playwright install-deps chromium
+
     - name: Build + start host project (when url is empty)
       if: inputs.url == ''
       shell: bash
@@ -122,24 +131,23 @@ runs:
         INPUT_START_COMMAND: ${{ inputs.start-command }}
         INPUT_WAIT_ON_PORT: ${{ inputs.wait-on-port }}
       run: |
-        install_cmd=(); build_cmd=(); start_cmd=()
-        if [ -n "$INPUT_INSTALL_COMMAND" ]; then
-          while IFS= read -r -d '' t; do install_cmd+=("$t"); done \
-            < <(printf '%s' "$INPUT_INSTALL_COMMAND" | xargs printf '%s\0')
-        fi
-        if [ -n "$INPUT_BUILD_COMMAND" ]; then
-          while IFS= read -r -d '' t; do build_cmd+=("$t"); done \
-            < <(printf '%s' "$INPUT_BUILD_COMMAND" | xargs printf '%s\0')
-        fi
+        # Upstream inlined these commands in this errexit shell; keep that behaviour.
+        cmd_file="$(mktemp)"
+        printf '%s\n' "$INPUT_INSTALL_COMMAND" > "$cmd_file"
+        bash -eo pipefail "$cmd_file"
+        printf '%s\n' "$INPUT_BUILD_COMMAND" > "$cmd_file"
+        bash -eo pipefail "$cmd_file"
+        rm -f "$cmd_file"
+        start_args=()
         if [ -n "$INPUT_START_COMMAND" ]; then
-          while IFS= read -r -d '' t; do start_cmd+=("$t"); done \
-            < <(printf '%s' "$INPUT_START_COMMAND" | xargs printf '%s\0')
+          printf '%s' "$INPUT_START_COMMAND" | xargs -r true >/dev/null
+          while IFS= read -r -d '' t; do start_args+=("$t"); done \
+            < <(printf '%s' "$INPUT_START_COMMAND" | xargs -r sh -c 'printf "%s\0" "$@"' sh)
         fi
-        "${install_cmd[@]}"
-        "${build_cmd[@]}"
-        nohup "${start_cmd[@]}" > axle-server.log 2>&1 &
+        nohup "${start_args[@]}" > axle-server.log 2>&1 &
         echo $! > axle-server.pid
         npx --yes wait-on "http://localhost:$INPUT_WAIT_ON_PORT" --timeout 90000
+
     - name: Scan
       id: run
       shell: bash
@@ -166,14 +174,16 @@ runs:
           --markdown-out "$GITHUB_WORKSPACE/axle-report.md"
         rc=$?
         set -e
-        echo "json-path=$GITHUB_WORKSPACE/axle-report.json" >> "$GITHUB_OUTPUT"
-        echo "markdown-path=$GITHUB_WORKSPACE/axle-report.md" >> "$GITHUB_OUTPUT"
+        safe_ws=$(printf '%s' "$GITHUB_WORKSPACE" | tr -d '\n\r')
+        echo "json-path=$safe_ws/axle-report.json" >> "$GITHUB_OUTPUT"
+        echo "markdown-path=$safe_ws/axle-report.md" >> "$GITHUB_OUTPUT"
         if [ $rc -eq 1 ]; then
           echo "failing=true" >> "$GITHUB_OUTPUT"
         else
           echo "failing=false" >> "$GITHUB_OUTPUT"
         fi
         exit $rc
+
     - name: Stop host project
       if: always() && inputs.url == ''
       shell: bash
@@ -181,6 +191,7 @@ runs:
         if [ -f axle-server.pid ]; then
           kill "$(cat axle-server.pid)" 2>/dev/null || true
         fi
+
     - name: Upload report
       if: always()
       uses: chainguard-actions/actions-upload-artifact@61ae9717c37cd5ac5fcaa5599c0dab961d043ecc # v4
@@ -190,6 +201,7 @@ runs:
           axle-report.json
           axle-report.md
           axle-server.log
+
     - name: Comment on PR
       if: always() && github.event_name == 'pull_request' && inputs.comment-on-pr == 'true'
       uses: chainguard-actions/actions-github-script@2b8beddf2d0d1ba8e353f16cae078671866153e7 # v7
